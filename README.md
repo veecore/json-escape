@@ -8,7 +8,7 @@ A highly **ergonomic**, well-tested, `no_std` library for streaming JSON string 
 
 The library provides a layered API to fit your needs:
 
-- **High-Level Iterators**: The `escape_str` and `unescape` functions provide a simple, iterator-based way to process entire string slices.
+- **High-Level Iterators**: The `escape_str`, `escape_bytes`, and `unescape` functions provide a simple, iterator-based way to process entire string or byte slices.
 - **Streaming for I/O**: The `stream::UnescapeStream` struct processes data in chunks, perfect for reading from files or network sockets.
 - **Low-Level Tokens**: The `token` module offers the most granular control for building custom processors.
 
@@ -42,6 +42,8 @@ let expected = r#"Hello, \"world\"!\nThis is a backslash: \\"#;
 let escaped_string: String = escape_str(input).collect();
 assert_eq!(escaped_string, expected);
 ````
+
+There is also `escape_bytes` for escaping raw bytes.
 
 ### Unescaping a String Slice
 
@@ -142,7 +144,7 @@ The only scenario where buffering has a slight edge is with trivial data (no esc
 
 For advanced use cases, the `token` and `explicit` modules provide more granular control.
 
-  - `json_escape::token`: The lowest-level API. It yields `UnescapedToken` and `EscapedToken` enums, which separate literal slices from processed characters. This is the most flexible and composable API, ideal for building custom state machines or processors.
+  - `json_escape::token`: The lowest-level API. It yields `UnescapedToken`, `EscapedToken`, and `EscapedByteToken` enums, which separate literal slices from processed characters. This is the most flexible and composable API, ideal for building custom state machines or processors.
   - `json_escape::explicit`: A slightly higher-level API that yields chunk structs (`UnescapedChunk`, `EscapedChunk`). These structs provide methods to inspect literal and processed parts, which is useful for debugging and logging.
 
 -----

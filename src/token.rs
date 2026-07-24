@@ -1,8 +1,9 @@
 //! Provides low-level, granular, token-based JSON string processing.
 //!
 //! This module offers the most fundamental building blocks for both escaping and
-//! unescaping. It provides iterators, [`UnescapeTokens`] and [`EscapeTokens`],
-//! that walk a byte/string slice and yield tokens. This approach is highly flexible
+//! unescaping. It provides iterators, [`UnescapeTokens`], [`EscapeTokens`], and
+//! [`EscapeByteTokens`], that walk a byte/string slice and yield tokens. This
+//! approach is highly flexible
 //! and composable, allowing consumers to handle the data in a zero-copy,
 //! streaming fashion for literal (non-processed) parts.
 //!
@@ -19,6 +20,10 @@
 //! string slices from the `&'static str` representation of an escaped character.
 //! This allows for efficient, allocation-free iteration over a string to produce
 //! its JSON-escaped form.
+//!
+//! The [`EscapeByteTokens`] iterator is the byte-oriented counterpart: it
+//! accepts raw `&[u8]` input that need not be valid UTF-8 and yields
+//! [`EscapedByteToken`]s, whose literal parts are byte slices.
 
 #[cfg(feature = "alloc")]
 use crate::DecodeUtf8Error;
@@ -38,7 +43,7 @@ use alloc::{borrow::Cow, string::String, vec::Vec};
 // Escaping
 //==============================================================================
 
-/// Creates an iterator that yields tokens of an escaped JSON string.
+/// Creates a streaming JSON string escaper from a string slice.
 ///
 /// See the [module-level documentation](self) for more details.
 #[inline]
@@ -84,6 +89,10 @@ impl fmt::Display for EscapedToken<'_> {
 #[derive(Clone, Debug)]
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct EscapeTokens<'a> {
+    /// Invariant: always a re-borrowed `&str`. The `from_utf8_unchecked` in
+    /// `next` relies on this together with the UTF-8 boundary guarantee (see
+    /// the shared-core section comment below). For arbitrary bytes, use
+    /// [`EscapeByteTokens`] instead.
     pub(crate) bytes: &'a [u8],
 }
 
@@ -99,37 +108,6 @@ impl<'a> EscapeTokens<'a> {
     #[inline(always)]
     pub(crate) fn escape(byte: u8) -> Option<&'static str> {
         ESCAPE_TABLE[byte as usize]
-    }
-
-    /// Splits the slice at the first byte that needs to be escaped.
-    ///
-    /// The first element of the returned tuple is the literal part, which is
-    /// guaranteed to be valid UTF-8. The second is the rest of the slice,
-    /// which starts with an escapable byte, or is empty.
-    ///
-    /// # SAFETY
-    ///
-    /// The input byte slice `bytes` must be valid UTF-8. This is because the
-    /// function uses `from_utf8_unchecked`, relying on the fact that all
-    /// escapable characters are single-byte ASCII and thus cannot occur in
-    /// the middle of a multi-byte UTF-8 sequence.
-    #[inline(always)]
-    pub(crate) unsafe fn split_at_escape(bytes: &[u8]) -> (&str, &[u8]) {
-        // Find the first byte that needs escaping.
-        let pos = match Self::find_escape_char(bytes) {
-            // Found a backslash, the literal is the part before it.
-            Some(p) => p,
-            // No more backslashes, the rest of the slice is a literal.
-            None => bytes.len(),
-        };
-
-        let (literal_bytes, rest) = bytes.split_at(pos);
-        // SAFETY: `find_escape_char` guarantees `pos` is on a UTF-8 boundary
-        // because escapable characters are single-byte ASCII.
-        (
-            unsafe { std::str::from_utf8_unchecked(literal_bytes) },
-            rest,
-        )
     }
 
     // Not public API. Exposed for test
@@ -365,31 +343,19 @@ impl<'a> Iterator for EscapeTokens<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.bytes.is_empty() {
-            return None;
-        }
-
-        if let Some(escaped) = Self::escape(self.bytes[0]) {
-            // --- Handle Escape ---
-            // An escapable byte is at the beginning of the slice.
-            self.bytes = &self.bytes[1..];
-            Some(EscapedToken::Escaped(escaped))
-        } else {
-            // --- Handle Literal ---
-            // SAFETY: Input is string
-            let (literal, rest) = unsafe { Self::split_at_escape(self.bytes) };
-            self.bytes = rest;
-            Some(EscapedToken::Literal(literal))
-        }
+        escape_iter_next(&mut self.bytes).map(|token| match token {
+            EscapedByteToken::Literal(literal) => {
+                // SAFETY: `self.bytes` came from a `&str` (see `EscapeTokens::new`),
+                // and `escape_iter_next` upholds the UTF-8 boundary guarantee
+                // (see the shared-core section comment below).
+                EscapedToken::Literal(unsafe { str::from_utf8_unchecked(literal) })
+            }
+            EscapedByteToken::Escaped(escaped) => EscapedToken::Escaped(escaped),
+        })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if self.bytes.is_empty() {
-            (0, Some(0))
-        } else {
-            // We'll yield at least 1 slice, and at most `len` slices if every byte is escaped.
-            (1, Some(self.bytes.len()))
-        }
+        escape_iter_size_hint(self.bytes)
     }
 }
 
@@ -431,11 +397,219 @@ impl<'a> From<EscapeTokens<'a>> for Cow<'a, str> {
     }
 }
 
+/// Creates a streaming JSON string escaper from a byte slice.
+///
+/// Unlike [`escape_str`], this accepts raw bytes rather than a validated
+/// `&str`, and its literal tokens are `&[u8]`. Escaping only ever triggers on
+/// `"`, `\`, and control bytes `0x00..=0x1F`, none of which can occur as the
+/// lead or a continuation byte of a multi-byte UTF-8 sequence — so the input
+/// need not be valid UTF-8 for the scan to be correct.
+///
+/// See the [module-level documentation](self) for more details.
+#[inline]
+pub fn escape_bytes<I: AsRef<[u8]> + ?Sized>(input: &I) -> EscapeByteTokens<'_> {
+    EscapeByteTokens::new(input.as_ref())
+}
+
+/// A token representing a piece of an escaped JSON byte stream.
+///
+/// This enum is the item yielded by the [`EscapeByteTokens`] iterator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapedByteToken<'a> {
+    /// A slice of the original input that did not require escaping.
+    Literal(&'a [u8]),
+    /// The `&'static str` representation of an escaped character (e.g., `r#"\n"#`).
+    ///
+    /// This is a `str` even though the surrounding stream is bytes, because
+    /// the ground truth for escape sequences — the escape table — stores them
+    /// as `&'static str` constants. Handing that `str` through unchanged keeps
+    /// every path cheap: a byte-oriented consumer gets bytes with a free
+    /// `as_bytes()` call, whereas yielding `&[u8]` here would force
+    /// string-oriented consumers to convert back to the `str` the sequence
+    /// started as, which is inconvenient (an unchecked UTF-8 cast or a
+    /// redundant validation).
+    Escaped(&'static str),
+}
+
+impl<'a> EscapedByteToken<'a> {
+    /// Returns the token's content as a byte slice, regardless of variant.
+    ///
+    /// For `Literal` this is the borrowed input slice; for `Escaped` it is
+    /// the byte representation of the `&'static str` escape sequence.
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &'a [u8] {
+        match self {
+            EscapedByteToken::Literal(b) => b,
+            EscapedByteToken::Escaped(s) => s.as_bytes(),
+        }
+    }
+}
+
+/// An iterator over a byte slice that yields [`EscapedByteToken`]s.
+///
+/// This is the byte-oriented counterpart to [`EscapeTokens`], sharing its
+/// escape-scanning machinery. Unlike `EscapeTokens`, the input need not be
+/// valid UTF-8: escaping only ever triggers on single-byte ASCII (`"`, `\`,
+/// and control bytes), so arbitrary bytes pass through literals untouched.
+#[derive(Clone, Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct EscapeByteTokens<'a> {
+    pub(crate) bytes: &'a [u8],
+}
+
+impl<'a> EscapeByteTokens<'a> {
+    /// Creates a new tokenizing byte escaper for the given byte slice.
+    #[inline]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+}
+
+impl<'a> Iterator for EscapeByteTokens<'a> {
+    type Item = EscapedByteToken<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        escape_iter_next(&mut self.bytes)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        escape_iter_size_hint(self.bytes)
+    }
+}
+
+impl<'a> FusedIterator for EscapeByteTokens<'a> {}
+
+#[cfg(feature = "alloc")]
+impl<'a> From<EscapeByteTokens<'a>> for Cow<'a, [u8]> {
+    /// Efficiently collects the escaped parts into a `Cow<'a, [u8]>`.
+    ///
+    /// This implementation is optimized to avoid allocation if possible:
+    /// - If the input requires **no escaping**, it returns `Cow::Borrowed`
+    ///   with a slice of the original bytes.
+    /// - If escaping is needed, it allocates a `Vec<u8>` and returns `Cow::Owned`.
+    fn from(mut iter: EscapeByteTokens<'a>) -> Self {
+        match iter.next() {
+            None => Cow::Borrowed(&[][..]),
+            Some(EscapedByteToken::Literal(b)) if iter.bytes.is_empty() => {
+                // No escape in the first (and only) chunk, so no escaping was needed.
+                Cow::Borrowed(b)
+            }
+            Some(first) => {
+                // Escaping occurred. We must allocate.
+                let mut buf = Vec::with_capacity(first.as_bytes().len() + iter.bytes.len());
+                buf.extend_from_slice(first.as_bytes());
+                buf.extend(iter);
+                Cow::Owned(buf)
+            }
+        }
+    }
+}
+
+//------------------------------------------------------------------------------
+// Shared core of the escape iterators
+//
+// `EscapeTokens` and `EscapeByteTokens` differ only in the type of their
+// literal tokens (`&str` vs `&[u8]`); the actual scanning logic lives in the
+// functions below and is shared by both `Iterator` implementations. The
+// chunk-level step is also shared with the `crate::explicit` escape iterators.
+//
+// UTF-8 boundary guarantee: `escape_iter_next` and `escape_chunk_next` split
+// the input only right before or after an escapable byte (an entry of
+// `ESCAPE_TABLE`), and escapable bytes are single-byte ASCII, which cannot
+// occur in the middle of a multi-byte UTF-8 sequence. Therefore, if the
+// input is valid UTF-8, every literal they yield is too. Unsafe callers may
+// rely on this to cast literals back to `&str` with `from_utf8_unchecked`;
+// any change to the splitting behavior or to the escape set must re-audit
+// those callers (grep for "UTF-8 boundary guarantee").
+//
+// The two functions intentionally duplicate the find-split-consume step:
+// composing one from the other would add a redundant table lookup and an
+// unreachable branch to a hot path.
+//------------------------------------------------------------------------------
+
+/// Bounds on the number of items the escaped stream will yield for `bytes`.
+///
+/// Shared by the `size_hint` of the [`EscapeTokens`] and [`EscapeByteTokens`]
+/// iterators, as well as the escape iterators of the [`crate::explicit`]
+/// module: the chunk-level bounds are the same, since every chunk consumes at
+/// least one byte.
+#[inline(always)]
+pub(crate) fn escape_iter_size_hint(bytes: &[u8]) -> (usize, Option<usize>) {
+    if bytes.is_empty() {
+        (0, Some(0))
+    } else {
+        // We'll yield at least 1 slice, and at most `len` slices if every byte is escaped.
+        (1, Some(bytes.len()))
+    }
+}
+
+/// Advances `bytes` past the next token of the escaped stream and returns it.
+///
+/// This is the single scanning step shared by the [`EscapeTokens`] and
+/// [`EscapeByteTokens`] iterators. It deliberately duplicates the scanning
+/// step of [`escape_chunk_next`] (see the section comment above).
+///
+/// Unsafe callers depend on the UTF-8 boundary guarantee documented in the
+/// section comment above.
+#[inline(always)]
+fn escape_iter_next<'a>(bytes: &mut &'a [u8]) -> Option<EscapedByteToken<'a>> {
+    if bytes.is_empty() {
+        return None;
+    }
+
+    if let Some(escaped) = EscapeTokens::escape(bytes[0]) {
+        // --- Handle Escape ---
+        // An escapable byte is at the beginning of the slice.
+        *bytes = &bytes[1..];
+        Some(EscapedByteToken::Escaped(escaped))
+    } else {
+        // --- Handle Literal ---
+        let pos = EscapeTokens::find_escape_char(bytes).unwrap_or(bytes.len());
+        let (literal, rest) = bytes.split_at(pos);
+        *bytes = rest;
+        Some(EscapedByteToken::Literal(literal))
+    }
+}
+
+/// Advances `bytes` past the next chunk of the escaped stream: a literal
+/// followed by at most one escape sequence.
+///
+/// This is the chunk-level counterpart of [`escape_iter_next`], shared by the
+/// escape iterators of the [`crate::explicit`] module. It deliberately
+/// duplicates the scanning step of [`escape_iter_next`] (see the section
+/// comment above).
+///
+/// Unsafe callers depend on the UTF-8 boundary guarantee documented in the
+/// section comment above.
+#[inline(always)]
+pub(crate) fn escape_chunk_next<'a>(
+    bytes: &mut &'a [u8],
+) -> Option<(&'a [u8], Option<&'static str>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let pos = EscapeTokens::find_escape_char(bytes).unwrap_or(bytes.len());
+    let (literal, rest) = bytes.split_at(pos);
+    if rest.is_empty() {
+        // No escape left: the rest of the input is a single trailing literal.
+        *bytes = rest;
+        Some((literal, None))
+    } else {
+        // An escapable byte follows the literal; consume it as well.
+        *bytes = &rest[1..];
+        let escaped = EscapeTokens::escape(rest[0])
+            .expect("find_escape_char found a byte not in ESCAPE_TABLE");
+        Some((literal, Some(escaped)))
+    }
+}
+
 //==============================================================================
 // Unescaping
 //==============================================================================
 
-/// Creates an iterator that yields tokens of an unescaped JSON string.
+/// Creates a streaming JSON string unescaper from a byte slice.
 ///
 /// See the [module-level documentation](self) for more details.
 #[inline]
@@ -1041,7 +1215,7 @@ pub(crate) fn append_char(buf: &mut Vec<u8>, c: char) {
 
 #[cfg(feature = "alloc")]
 mod iter_traits {
-    use super::{EscapedToken, UnescapedToken, append_char};
+    use super::{EscapedByteToken, EscapedToken, UnescapedToken, append_char};
     use alloc::string::String;
     use alloc::vec::Vec;
 
@@ -1062,6 +1236,25 @@ mod iter_traits {
             iter.into_iter().for_each(move |token| {
                 self.push_str(token.as_str());
             });
+        }
+    }
+
+    /// Collects an iterator of escaped byte tokens into a byte vector.
+    impl<'a> FromIterator<EscapedByteToken<'a>> for Vec<u8> {
+        #[inline]
+        fn from_iter<I: IntoIterator<Item = EscapedByteToken<'a>>>(iter: I) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend(iter);
+            buf
+        }
+    }
+
+    /// Extends a byte vector with an iterator of escaped byte tokens.
+    impl<'a> Extend<EscapedByteToken<'a>> for Vec<u8> {
+        #[inline]
+        fn extend<I: IntoIterator<Item = EscapedByteToken<'a>>>(&mut self, iter: I) {
+            iter.into_iter()
+                .for_each(move |token| self.extend_from_slice(token.as_bytes()));
         }
     }
 
@@ -1254,6 +1447,66 @@ mod tests {
         assert_eq!(iter.next(), Some(EscapedToken::Escaped(r#"\n"#)));
         assert_eq!(iter.next(), Some(EscapedToken::Literal("world")));
         assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_escape_bytes_simple() {
+        let mut iter = escape_bytes(b"hello\nworld");
+        assert_eq!(iter.next(), Some(EscapedByteToken::Literal(b"hello")));
+        assert_eq!(iter.next(), Some(EscapedByteToken::Escaped(r#"\n"#)));
+        assert_eq!(iter.next(), Some(EscapedByteToken::Literal(b"world")));
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_escape_bytes_non_utf8() {
+        // A lone continuation byte (0x80) is not valid UTF-8 on its own, but since
+        // it can never be an escapable byte, it must pass through untouched.
+        let input: &[u8] = b"a\x80\"b";
+        let mut iter = escape_bytes(input);
+        assert_eq!(iter.next(), Some(EscapedByteToken::Literal(b"a\x80")));
+        assert_eq!(iter.next(), Some(EscapedByteToken::Escaped(r#"\""#)));
+        assert_eq!(iter.next(), Some(EscapedByteToken::Literal(b"b")));
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_escape_bytes_collect_and_cow() {
+        // FromIterator<EscapedByteToken> for Vec<u8>.
+        let collected: alloc::vec::Vec<u8> = escape_bytes(b"a\x80\nb").collect();
+        assert_eq!(collected, b"a\x80\\nb");
+
+        // Cow conversion: borrowed when no escaping is needed, owned otherwise.
+        let borrowed: Cow<[u8]> = escape_bytes(b"plain").into();
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), b"plain");
+
+        let owned: Cow<[u8]> = escape_bytes(b"a\nb").into();
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(owned.as_ref(), br#"a\nb"#);
+
+        let empty: Cow<[u8]> = escape_bytes(b"").into();
+        assert!(matches!(empty, Cow::Borrowed(_)));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_escaped_byte_token_as_bytes() {
+        let tokens: alloc::vec::Vec<_> = escape_bytes(b"a\nb").map(|t| t.as_bytes()).collect();
+        assert_eq!(tokens, [&b"a"[..], br#"\n"#, b"b"]);
+    }
+
+    #[test]
+    fn test_escape_bytes_matches_escape_str() {
+        let input = "Hello, \"world\"!\nThis has a \\ backslash and a tab\t.";
+        let from_str: alloc::vec::Vec<_> = EscapeTokens::new(input).map(|t| t.as_str()).collect();
+        let from_bytes: alloc::vec::Vec<_> = escape_bytes(input)
+            .map(|t| match t {
+                EscapedByteToken::Literal(b) => core::str::from_utf8(b).unwrap(),
+                EscapedByteToken::Escaped(s) => s,
+            })
+            .collect();
+        assert_eq!(from_str, from_bytes);
     }
 
     #[test]

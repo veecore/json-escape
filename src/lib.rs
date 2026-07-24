@@ -2,8 +2,9 @@
 //!
 //! Welcome to a highly efficient, `no_std` compatible library for handling JSON string escaping and unescaping. This crate provides iterator-based tools that process strings on the fly, avoiding heap allocations for the entire result. It's designed for performance-critical applications, such as parsing large JSON files or working in memory-constrained environments. ⚡
 //!
-//! The core of the library is two iterator structs:
+//! The core of the library is three iterator structs:
 //! - **[`Escape`]**: Takes a string slice (`&str`) and yields escaped string slices ready for JSON serialization.
+//! - **[`EscapeBytes`]**: Takes a byte slice (`&[u8]`) and yields escaped byte slices ready for JSON serialization.
 //! - **[`Unescape`]**: Takes a byte slice (`&[u8]`) representing the content of a JSON string and yields the decoded byte slices.
 //!
 //! ## Key Features
@@ -35,6 +36,8 @@
 //! // let escaped_string: String = escape_str(input).collect();
 //! // assert_eq!(escaped_string, expected);
 //! ```
+//!
+//! There is also [`escape_bytes`] for escaping raw bytes.
 //!
 //! ## Quick Start: Unescaping a String
 //!
@@ -76,7 +79,7 @@ extern crate alloc;
 
 #[cfg(any(test, feature = "alloc"))]
 use alloc::{borrow::Cow, string::String, vec::Vec};
-use token::EscapeTokens;
+use token::{EscapeByteTokens, EscapeTokens};
 
 use core::{
     char,
@@ -257,6 +260,146 @@ impl<'a> From<Escape<'a>> for Cow<'a, str> {
     /// # }
     /// ```
     fn from(iter: Escape<'a>) -> Self {
+        iter.inner.into()
+    }
+}
+
+/// Creates a streaming JSON string escaper from a byte slice.
+///
+/// The returned [`EscapeBytes`] iterator lazily processes the input bytes,
+/// yielding slices that represent the escaped output. Unlike [`escape_str`],
+/// the input need not be valid UTF-8; see [`token::escape_bytes`] for details.
+///
+/// # Examples
+///
+/// ```
+/// use json_escape::escape_bytes;
+///
+/// let escaper = escape_bytes(b"a\nb");
+/// let escaped_parts: Vec<_> = escaper.collect();
+///
+/// assert_eq!(escaped_parts, vec![&b"a"[..], br#"\n"#, b"b"]);
+/// ```
+#[inline]
+pub fn escape_bytes<I: AsRef<[u8]> + ?Sized>(input: &I) -> EscapeBytes<'_> {
+    EscapeBytes {
+        inner: EscapeByteTokens::new(input.as_ref()),
+    }
+}
+
+/// A streaming JSON string escaper that yields `&'a [u8]` slices.
+///
+/// This struct is created by the [`escape_bytes`] function. It is the
+/// byte-oriented counterpart of [`Escape`]: it breaks the input into chunks
+/// at each byte that needs to be escaped according to JSON rules.
+///
+/// - For sequences of safe bytes, it yields a single borrowed slice (`&'a [u8]`).
+/// - For each byte that must be escaped, it yields a `'static` slice
+///   containing the escaped representation (e.g., `br#"\n"#`).
+///
+/// # Trait Implementations
+///
+/// - **`PartialEq`**, **`PartialEq<B: AsRef<[u8]>>`**: Allows direct comparison of the escaped output. An `EscapeBytes` iterator is equal to another `EscapeBytes` or a byte slice if they produce an identical sequence of escaped bytes.
+/// - **`From<EscapeBytes<'a>> for Cow<'a, [u8]>`** (requires `alloc` feature): Provides an efficient way to convert the iterator into a potentially owned byte vector.
+#[derive(Clone)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct EscapeBytes<'a> {
+    inner: EscapeByteTokens<'a>,
+}
+
+impl<'a> Iterator for EscapeBytes<'a> {
+    type Item = &'a [u8];
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<&'a [u8]> {
+        self.inner.next().map(|t| t.as_bytes())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a> FusedIterator for EscapeBytes<'a> {}
+
+impl fmt::Debug for EscapeBytes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EscapeBytes").finish_non_exhaustive()
+    }
+}
+
+impl<B: AsRef<[u8]> + ?Sized> PartialEq<B> for EscapeBytes<'_> {
+    /// Compares the escaped output with any byte-slice-like object.
+    ///
+    /// This is primarily a convenience for testing, allowing you to check the
+    /// fully concatenated result of an `EscapeBytes` iterator against a known
+    /// `&[u8]` or `&str`.
+    ///
+    /// The notion of equality is based on the **output**, not the iterator's internal state.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use json_escape::escape_bytes;
+    ///
+    /// let escaper = escape_bytes(b"key\tvalue");
+    ///
+    /// // The escaper's output, when concatenated, equals the right-hand side.
+    /// assert_eq!(escaper, br#"key\tvalue"#);
+    /// ```
+    fn eq(&self, other: &B) -> bool {
+        let mut other = other.as_ref();
+        for chunk in self.clone() {
+            if !other.starts_with(chunk) {
+                return false;
+            }
+            other = &other[chunk.len()..];
+        }
+        // We completely searched it
+        other.is_empty()
+    }
+}
+
+impl<'a, 'b> PartialEq<EscapeBytes<'a>> for EscapeBytes<'b> {
+    /// Compares two `EscapeBytes` iterators for equality.
+    ///
+    /// Two `EscapeBytes` iterators are considered equal if they'll produce the same **output**.
+    /// It first performs a fast check on the underlying byte slices.
+    fn eq(&self, other: &EscapeBytes<'a>) -> bool {
+        // Fast path: if they are views into the same underlying data.
+        self.inner.bytes == other.inner.bytes || chunks_eq(self.clone(), other.clone())
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> From<EscapeBytes<'a>> for Cow<'a, [u8]> {
+    /// Efficiently collects the escaped parts into a `Cow<'a, [u8]>`.
+    ///
+    /// This implementation is optimized to avoid allocation if possible:
+    /// - If the input requires **no escaping**, it returns `Cow::Borrowed`
+    ///   with a slice of the original bytes.
+    /// - If escaping is needed, it allocates a `Vec<u8>` and returns `Cow::Owned`.
+    ///
+    /// **Requires the `alloc` feature.**
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # #[cfg(feature = "alloc")] {
+    /// use json_escape::escape_bytes;
+    /// use std::borrow::Cow;
+    ///
+    /// // No escaping needed, so no allocation occurs.
+    /// let cow_borrowed: Cow<[u8]> = escape_bytes(b"plain text").into();
+    /// assert!(matches!(cow_borrowed, Cow::Borrowed(_)));
+    ///
+    /// // Escaping is required, so a new Vec<u8> is allocated.
+    /// let cow_owned: Cow<[u8]> = escape_bytes(b"text with\nnewline").into();
+    /// assert!(matches!(cow_owned, Cow::Owned(_)));
+    /// assert_eq!(cow_owned.as_ref(), br#"text with\nnewline"#);
+    /// # }
+    /// ```
+    fn from(iter: EscapeBytes<'a>) -> Self {
         iter.inner.into()
     }
 }
@@ -1475,6 +1618,53 @@ mod tests {
         let mut iter = escape_str(input);
         assert_eq!(iter.next(), Some("❤️"));
         assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_escape_bytes_chunks() {
+        let input = b"prefix\npostfix";
+        let mut iter = escape_bytes(input);
+        assert_eq!(iter.next(), Some(&b"prefix"[..]));
+        assert_eq!(iter.next(), Some(&br#"\n"#[..]));
+        assert_eq!(iter.next(), Some(&b"postfix"[..]));
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_escape_bytes_non_utf8() {
+        // A lone continuation byte is not valid UTF-8; it must pass through.
+        let input = b"a\x80\"b";
+        let mut iter = escape_bytes(input);
+        assert_eq!(iter.next(), Some(&b"a\x80"[..]));
+        assert_eq!(iter.next(), Some(&br#"\""#[..]));
+        assert_eq!(iter.next(), Some(&b"b"[..]));
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn test_escape_bytes_partial_eq() {
+        assert_eq!(escape_bytes(b"key\tvalue"), br#"key\tvalue"#);
+        assert_ne!(escape_bytes(b"key\tvalue"), b"key\tvalue");
+        // Iterator-to-iterator: same output from different underlying data.
+        assert_eq!(escape_bytes(b"a\nb"), escape_bytes(b"a\nb".as_slice()));
+        assert_ne!(escape_bytes(b"a\nb"), escape_bytes(b"a\tb"));
+    }
+
+    #[test]
+    fn test_escape_bytes_cow() {
+        // No escaping needed: borrows the original input.
+        let borrowed: Cow<[u8]> = escape_bytes(b"plain").into();
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), b"plain");
+
+        // Escaping needed: allocates.
+        let owned: Cow<[u8]> = escape_bytes(b"a\x80\nb").into();
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(owned.as_ref(), b"a\x80\\nb");
+
+        let empty: Cow<[u8]> = escape_bytes(b"").into();
+        assert!(matches!(empty, Cow::Borrowed(_)));
+        assert!(empty.is_empty());
     }
 
     // ===================== Unescape ===================== //
