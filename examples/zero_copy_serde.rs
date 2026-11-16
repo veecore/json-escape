@@ -1,6 +1,6 @@
 //! Advanced integration: zero-copy nested JSON parsing with `serde_json::RawValue`.
 
-use json_escape::unescape_quoted;
+use json_escape::{TokensExt, unescape_maybe_quoted};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -28,7 +28,7 @@ fn main() {
     let outer: OuterPayload = serde_json::from_str(response_body).unwrap();
 
     // Create a reader that streams the unescaped inner payload.
-    let reader = unescape_quoted(outer.payload.get());
+    let reader = unescape_maybe_quoted(outer.payload.get()).reader();
 
     // Deserialize inner payload directly, without an intermediate String.
     let inner: InnerPayload = serde_json::from_reader(reader).unwrap();

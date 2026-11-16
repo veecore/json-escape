@@ -5,8 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),  
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.1] - 2025-11-11
+## [0.4.0] - 2026-11-16
 
+### ⚠️ Performance & Upgrade Advisory
+* **Experimental Architecture & Performance Notice:** This release is focused on experimenting with new modular APIs, pluggable scanners, compile-time macros, and integration with `colorless`. The codebase has **not yet been audited or tuned for raw performance**. Recent benchmarks show that streaming is currently not decisively faster than buffering (in contrast to earlier v0.3.x benchmarks), and users may observe a non-severe performance drop in throughput. If your production environment relies on peak raw streaming performance from v0.3.x, you may wish to defer upgrading until a performance-focused follow-up release.
+
+### Added
+* **Compile-Time Macros (`macros` feature):** Added `escape!`, `unescape!`, `escape_file!`, and `unescape_file!` proc-macros for zero-runtime-overhead static JSON string processing.
+* **Pluggable Scanner API:** Introduced a pluggable `Scanner` trait in the `scan` module for boundary detection during unescaping. `UnescapeTokens` now takes a `Scanner` generic parameter, allowing users to define custom logic for detecting boundaries (e.g. quotes or control characters).
+* **Strict JSON Scanning:** Added `JsonScanner` which strictly looks for escape characters (`\`), string terminators (`"`), and unescaped control characters (bytes < 0x20), allowing seamless integration with custom deserializers without manual pre-scanning.
+* **Absolute Position Tracking:** Added a `bytes_consumed()` method to `UnescapeTokens`, `Unescape`, and `UnescapeStream`. This allows users to accurately calculate the absolute byte offset of the parser from the beginning of the string or stream (e.g., to pinpoint the exact absolute location of an `UnescapeError`).
+* **Consistent Error Display:** Added `std::fmt::Display` implementations to all inner error structs (`InvalidEscapeError`, `LoneSurrogateError`, `IllegalCharacterError`, etc.) for consistency and improved developer ergonomics when matching on specific error variants.
+* **New Error Variant:** Added `IllegalCharacter` variant to `UnescapeErrorKind` for strict parsing violations detected by `JsonScanner`.
+
+### Changed
+* **Architectural Simplification:** The `explicit` module has been completely purged from the crate. The `lib.rs` API now directly wraps the modular `token` and `scan` modules.
+* **Purer Error Truncation Behavior:** When using `.display_utf8_lossy()` on a string with an invalid escape sequence (e.g., `this is ok \n but this is not \z`), the valid literal parts *before* the error (`this is ok \n but this is not `) are now correctly yielded and displayed. Previously, the entire chunk containing the error was dropped.
+* **Removed Synchronous Methods:** The `ChunkSource` trait, `ReadChunkSource` struct, and `unescape_from_source` function in the `stream` module have been fully removed.
+* **API Renaming:** Renamed `encode_to_end` and `encode_to_string` to `append_to_vec` and `append_to_string` for clarity and consistency across `Token` structures.
+* **Offset Type Safety:** Changed `UnescapeError::offset` to return `u8` backed by `NonZeroU8`, enforcing that the error offset is never zero and providing stronger type guarantees internally.
+* **Test Isolation:** Rigorously separated tests by keeping unit tests in `src/` and moving public API integration tests to `tests/`.
+
+## [0.3.1] - 2025-11-11
 ### Added
 
 * `unescape_stream_into!`: A new runtime-agnostic macro to drive the unescaping process. This macro allows you to provide `async` or `sync` expressions for reading and writing, hiding the `loop`, `try_unescape_next`, and `finish` boilerplate. This is now the recommended way to process streams.

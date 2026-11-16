@@ -1,10 +1,10 @@
 //! Demonstrates streaming unescape from a file using `UnescapeStream`.
 
-use json_escape::token::UnescapedToken;
-use json_escape::unescape_stream_into;
+use colorless::FallibleExt;
+use json_escape::unescape::DefaultScanner;
+use json_escape::unescape::stream::{ChunkedReadSource, UnescapeStream};
 use std::error::Error;
 use std::fs::File;
-use std::io::Read;
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -12,35 +12,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Example input file: contains escaped JSON string like
     //   "Hello, \\\"stream\\\"! \\uD83D\\uDE00 Goodbye!"
-    let mut file = File::open(file_path)
+    let file = File::open(file_path)
         .expect("Failed to open tests/data/escaped.txt. Make sure the file exists.");
 
-    let mut result = String::new();
+    let mut result = Vec::new();
 
-    // Fixed-size buffer
-    let mut buf = [0u8; 8];
+    UnescapeStream::new(ChunkedReadSource::new(file), DefaultScanner)
+        .unescape_into(&mut result)
+        .result_()??;
 
-    unescape_stream_into! {
-        Read: {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                // EOF
-                None
-            } else {
-                Some(&buf[..n])
-            }
-        },
-        Write: |token| {
-            match token {
-                UnescapedToken::Literal(bytes) => {
-                    result.push_str(std::str::from_utf8(bytes).unwrap())
-                }
-                UnescapedToken::Unescaped(c) => result.push(c),
-            }
-        },
-    }
-
-    println!("Unescaped file content:\n{}", result);
+    println!(
+        "Unescaped file content:\n{}",
+        String::from_utf8_lossy(&result)
+    );
     Ok(())
 }
 

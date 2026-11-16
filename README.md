@@ -58,59 +58,104 @@ let decoded_cow: Cow<str> = unescape(input).decode_utf8().unwrap();
 assert_eq!(decoded_cow, expected);
 ```
 
------
 
-## Streaming Unescape for I/O 🚀
+### Compile-Time Macros
 
-The most powerful feature is the ability to unescape a stream of data chunks without buffering them. The `stream::UnescapeStream` struct is designed for this purpose.
+If your JSON strings are known at compile time, you can eliminate runtime overhead entirely by enabling the `macros` feature:
 
-You "push" byte slices into the unescaper as you receive them (e.g., from a file or network socket). It correctly handles complex escape sequences, like surrogate pairs, that might be split across chunks.
+```toml
+[dependencies]
+json-escape = { version = "0.3.1", features = ["macros"] }
+```
 
 ```rust
-use json_escape::{stream::UnescapeStream, token::UnescapedToken};
+use json_escape::{escape, unescape};
 
-// A JSON string split into multiple parts.
-// The surrogate pair `\uD83D\uDE00` (😀) is split across the boundary.
-let parts = vec![
-    br#"Hello, W\"orld! \uD83D"#.as_slice(),
-    br#"\uDE00 Goodbye!"#.as_slice(),
+// These compile down directly to static string literals!
+let safe = escape!("hello\nworld"); // -> "hello\\nworld"
+let raw = unescape!(r#"hello\nworld"#); // -> "hello\nworld"
+```
+
+-----
+
+## Streaming Unescape for I/O (Powered by Colorless) 🚀
+
+The crate provides allocation-free, incremental unescaping of chunked streams via `stream::UnescapeStream`. It correctly stitches boundary-spanning escape sequences—such as UTF-16 surrogate pairs (`\uD83D\uDE00`) or standard multi-byte escapes split across buffer boundaries.
+
+### Write-Once Sync & Async Control Flow
+
+The streaming engine is built on [**Colorless**](https://github.com/veecore/colorless-rs), an experimental Rust toolkit for write-once control flow across multiple execution contexts. By parameterizing over `ChunkSource` and `TokenSink`, the exact same unescape loop operates seamlessly across:
+- **Synchronous execution** (e.g. `std::io::Read`, in-memory iterators)
+- **Asynchronous state machines** (e.g. async I/O streams, network sockets)
+
+without runtime boxing, dynamic dispatch, or code duplication.
+
+### Example: Streaming from a File or Reader
+
+```rust
+use std::fs::File;
+use colorless::FallibleExt;
+use json_escape::unescape::DefaultScanner;
+use json_escape::unescape::stream::{ChunkedReadSource, UnescapeStream};
+
+let file = File::open("tests/data/escaped.txt")?;
+let mut output = Vec::new();
+
+// UnescapeStream stitches boundary chunks directly into any TokenSink (e.g. Vec<u8> or String)
+UnescapeStream::new(ChunkedReadSource::new(file), DefaultScanner)
+    .unescape_into(&mut output)
+    .result_()??;
+
+println!("Unescaped: {}", String::from_utf8_lossy(&output));
+```
+
+### Example: Streaming In-Memory Chunks
+
+```rust
+use colorless::IdentityExt;
+use colorless::iter::from_iter;
+use json_escape::unescape::DefaultScanner;
+use json_escape::unescape::stream::{IterSource, UnescapeStream};
+
+// A surrogate pair \uD83D\uDE00 (😀) split across chunk boundaries
+let chunks = vec![
+    r#"Hello, \"world\"! \uD83D"#,
+    r#"\uDE00 Goodbye!"#,
 ];
+let mut output = String::new();
 
-let mut unescaper = UnescapeStream::new();
-let mut unescaped_string = String::new();
+let mut stream = UnescapeStream::new(IterSource(from_iter(chunks)), DefaultScanner);
+stream.unescape_into(&mut output).sync_().unwrap();
 
-for part in parts {
-    // Process the next part of the stream.
-    // This yields any character that was completed at the boundary plus an
-    // iterator for the rest of the chunk.
-    let (boundary_char, rest_of_part) = unescaper.try_unescape_next(part).unwrap();
+assert_eq!(output, "Hello, \"world\"! 😀 Goodbye!");
+```
 
-    // 1. Handle the character that may have spanned the boundary.
-    if let Some(c) = boundary_char {
-        unescaped_string.push(c);
-    }
+### Async Streams
 
-    // 2. Process the rest of the current chunk.
-    for token in rest_of_part {
-        match token.unwrap() {
-            UnescapedToken::Literal(literal) => {
-                unescaped_string.push_str(std::str::from_utf8(literal).unwrap())
-            }
-            UnescapedToken::Unescaped(ch) => unescaped_string.push(ch),
-        }
-    }
-}
+When working with async sources and sinks, drive the pipeline with `colorless::AsyncExt`:
 
-// IMPORTANT: Always call finish() to detect errors at the end of the stream.
-unescaper.finish().unwrap();
+```rust
+use colorless::AsyncExt;
 
-assert_eq!(unescaped_string, r#"Hello, W"orld! 😀 Goodbye!"#);
-println!("Successfully unescaped stream: {}", unescaped_string);
+// Drives the exact same unescape state machine asynchronously:
+stream.unescape_into(&mut async_sink).async_().await?;
+```
+
+To enable streaming support, include the `stream` feature in `Cargo.toml`:
+
+```toml
+[dependencies]
+json-escape = { version = "0.4.0", features = ["stream"] }
 ```
 
 -----
 
 ## Performance
+
+> [!WARNING]
+> **Advisory on v0.4.0 Performance & Experimental Focus**
+> In this release, the codebase underwent extensive restructuring to experiment with modular architectures, pluggable boundary scanners, compile-time macros, and integration with `colorless`.
+> **This release has not yet been audited or tuned for raw performance.** Recent benchmarks indicate that streaming is currently not decisively faster than buffering, and users may experience a non-severe throughput drop compared to v0.3.x. If your existing production workloads rely strictly on peak streaming throughput from v0.3.x, you may wish to remain on v0.3.1 while we profile and optimize the new implementation for a future release.
 
 The library's design focuses on minimizing allocations and maximizing throughput. A SWAR-based (SIMD Within a Register) algorithm makes scanning for escapes nearly free, but the biggest advantage comes from the `UnescapeStream` API for I/O tasks.
 
@@ -118,15 +163,13 @@ The library's design focuses on minimizing allocations and maximizing throughput
 
 To quantify the advantage of true streaming, we benchmarked `UnescapeStream` against the traditional approach of collecting all I/O chunks into a single buffer *before* unescaping.
 
-The results are clear: **for any realistic I/O, the streaming API is significantly faster and more memory-efficient.**
+The results below reflect benchmarks from earlier v0.3 releases:
 
 | Workload | Chunk Size | Performance Advantage (Streaming vs. Buffering) |
 | :--- | :--- | :--- |
 | **Dense & Unicode Escapes** | All Sizes | 🚀 Up to **5× faster** |
 | **Sparse Escapes** | All Sizes | ✅ Up to **2.2× faster** |
 | **No Escapes (Ideal I/O)**| Typical (≥1KB) | 👍 **1.7× faster** |
-
-
 
 **Why is streaming so much faster?**
 
@@ -138,12 +181,12 @@ The only scenario where buffering has a slight edge is with trivial data (no esc
 
 -----
 
-## Low-Level APIs (`token` and `explicit`)
+## Low-Level APIs (`token` and `scan`)
 
-For advanced use cases, the `token` and `explicit` modules provide more granular control.
+For advanced use cases, the `token` and `scan` modules provide granular control:
 
-  - `json_escape::token`: The lowest-level API. It yields `UnescapedToken` and `EscapedToken` enums, which separate literal slices from processed characters. This is the most flexible and composable API, ideal for building custom state machines or processors.
-  - `json_escape::explicit`: A slightly higher-level API that yields chunk structs (`UnescapedChunk`, `EscapedChunk`). These structs provide methods to inspect literal and processed parts, which is useful for debugging and logging.
+  - `json_escape::token`: The lowest-level API. It yields `UnescapedToken` and `EscapedToken` enums, which separate literal slices from processed characters. This is the most flexible and composable API, ideal for building custom state machines or parsers.
+  - `json_escape::scan`: Pluggable boundary scanners (`Scanner`, `DefaultScanner`, `JsonScanner`, `QuoteScanner`) to customize when escaping and unescaping pause or split chunks (e.g. strict control-character and quote detection for deserializers).
 
 -----
 
@@ -154,6 +197,7 @@ You can find complete, runnable examples in the [`examples/`](examples) director
   - `simple_unescape.rs`: Basic usage of the high-level `unescape` iterator.
   - `stream_file.rs`: A practical example of using `UnescapeStream` to read and process a file.
   - `zero_copy_serde.rs`: Demonstrates how to parse a JSON field containing an escaped JSON string directly into a `serde` struct without intermediate allocations.
+  - `mock_deserializer.rs`: Demonstrates how to parse a JSON string with `unescape_until_quote` without manual pre-scanning.
 
 -----
 
@@ -169,19 +213,21 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-json-escape = "0.3.0"
+json-escape = "0.4.0"
 ```
 
 ### Feature Flags
 
   - `alloc` (enabled by default): Provides `Cow`, `String`, and `Vec` conversions.
   - `std` (enabled by default): Provides `std::io::Read` and `std::error::Error` implementations.
+  - `macros`: Provides compile-time `escape!`, `unescape!`, `escape_file!`, and `unescape_file!`.
+  - `stream`: Enables `UnescapeStream` for streaming I/O.
 
 For `no_std` environments without an allocator, use:
 
 ```toml
 [dependencies]
-json-escape = { version = "0.3.0", default-features = false }
+json-escape = { version = "0.4.0", default-features = false }
 ```
 
 ## License

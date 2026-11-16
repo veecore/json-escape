@@ -1,10 +1,10 @@
 [package]
 name = "json-escape"
 description = "A no_std, zero-copy, allocation-free library for streaming JSON string escaping and unescaping. Ergonomic, fast, RFC 8259 compliant, with layered APIs for iterators, I/O streaming, and low-level tokens."
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 authors = ["Victor <victorayo206@example.com>"]
-rust-version = "1.87"
+rust-version = "1.95"
 license = "MIT"
 homepage = "https://github.com/veecore/json-escape"
 documentation = "https://docs.rs/json-escape/"
@@ -21,16 +21,28 @@ exclude = [
     "/benches",
 ]
 
+[workspace]
+members = [".", "json-escape-macro"]
+
 [dependencies]
 memchr = "2.7.5"
+bytes = { version = "1", optional = true, default-features = false }
+bytestring = { version = "1", optional = true, default-features = false }
+json-escape-macro = { path = "json-escape-macro", version = "0.4.0", optional = true }
+sealed = "0.7.0"
+colorless = { path = "../colorless/crates/facade", version = "0.1.0", optional = true, features = ["relaxed-drop"] }
 
 [features]
 alloc = []
+bytes = ["alloc", "dep:bytes"]
+bytestring = ["alloc", "dep:bytestring"]
+macros = ["json-escape-macro"]
 default = ["std"]
 std = ["alloc"]
 # This feature is enabled automatically by build.rs when using a nightly toolchain.
 # You can also enable it manually with `cargo build --features simd`.
 simd = []
+stream = ["std", "colorless"]
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -40,6 +52,7 @@ serde_json = {version = "1.0", features = ["raw_value"]}
 [[bench]]
 name = "escape_unescape_benches"
 harness = false
+required-features = ["stream", "alloc"]
 
 [[example]]
 name = "simple_unescape"
@@ -48,10 +61,7 @@ path = "examples/simple_unescape.rs"
 [[example]]
 name = "stream_file"
 path = "examples/stream_file.rs"
-
-[[example]]
-name = "stream_file_fn"
-path = "examples/stream_file_fn.rs"
+required-features = ["stream", "alloc"]
 
 [[example]]
 name = "zero_copy_serde"
@@ -60,3 +70,7 @@ path = "examples/zero_copy_serde.rs"
 [[example]]
 name = "custom_processor_tokens"
 path = "examples/custom_processor_tokens.rs"
+
+[[example]]
+name = "mock_deserializer"
+path = "examples/mock_deserializer.rs"

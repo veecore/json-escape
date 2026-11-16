@@ -1,0 +1,16 @@
+[package]
+name = "json-escape-macro"
+version = "0.4.0"
+edition = "2024"
+authors = ["Victor <victorayo206@example.com>"]
+description = "Procedural macros for compile-time JSON escaping and unescaping."
+license = "MIT"
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = { version = "2.0", features = ["full"] }
